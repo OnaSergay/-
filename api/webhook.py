@@ -1,12 +1,13 @@
 import os
-import json
 import aiohttp
-from aiohttp import web
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 OCR_KEY = os.environ["OCR_SPACE_KEY"]
 TMDB_KEY = os.environ.get("TMDB_API_KEY", "")
 
+app = FastAPI()
 ITEMS = []
 
 async def send_message(chat_id, text):
@@ -54,11 +55,12 @@ async def shikimori_lookup(title):
         return "anime", data[0].get("description") or ""
     return None, None
 
-async def handler(request):
+@app.post("/api/webhook.py")
+async def handler(request: Request):
     try:
         body = await request.json()
     except Exception:
-        return web.json_response({"ok": True})
+        return JSONResponse({"ok": True})
 
     message = body.get("message", {})
     chat_id = message.get("chat", {}).get("id")
@@ -66,7 +68,7 @@ async def handler(request):
     photo = message.get("photo")
 
     if not chat_id:
-        return web.json_response({"ok": True})
+        return JSONResponse({"ok": True})
 
     if text == "/start":
         await send_message(chat_id, "Кидай скриншот или текст. /list — список.")
@@ -107,7 +109,6 @@ async def handler(request):
             emoji = {"movie": "🎬 Фильм", "series": "📺 Сериал", "anime": "🎌 Аниме"}.get(cat, "•")
             await send_message(chat_id, f"Сохранено {emoji}\n{title}\n{final_desc[:300]}")
     else:
-        # текстовое сообщение
         if " — " in text:
             title, desc = text.split(" — ", 1)
         elif " - " in text:
@@ -125,7 +126,4 @@ async def handler(request):
         emoji = {"movie": "🎬 Фильм", "series": "📺 Сериал", "anime": "🎌 Аниме"}.get(cat, "•")
         await send_message(chat_id, f"Сохранено {emoji}\n{title}\n{final_desc[:300]}")
 
-    return web.json_response({"ok": True})
-
-app = web.Application()
-app.router.add_post("/api/webhook.py", handler)
+    return JSONResponse({"ok": True})
