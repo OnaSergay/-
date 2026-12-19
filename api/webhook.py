@@ -44,32 +44,35 @@ async def ocr_extract(image_url):
 def extract_title(text):
     lines = [l.strip() for l in text.splitlines() if l.strip()]
 
-    # 1. Ищем строку с кавычками любого вида
     for line in lines:
         m = re.search(r'[«"“]([^«»"”]{2,60})[»"”]', line)
         if m:
-            candidate = m.group(1).strip()
-            if len(re.findall(r'[A-Za-zА-Яа-яЁё]', candidate)) >= 2:
-                return candidate
+            cand = m.group(1).strip()
+            if len(re.findall(r'[A-Za-zА-Яа-яЁё]', cand)) >= 2:
+                return cand
 
-    # 2. Ищем после к/ф, фильм, сериал, аниме
     for line in lines:
         m = re.search(r'(?:к/ф|фильм|сериал|аниме)\s+([A-Za-zА-Яа-яЁё0-9\s\-:]{2,60})', line, re.I)
         if m:
             return m.group(1).strip()
 
-    # 3. Первая "чистая" строка с достаточным количеством букв
-    bad_words = ["подписк", "рекоменд", "главная", "друзья", "профиль", "тыс", "лайк", "коммент", "поиск", "мотрет"]
+    bad_words = [
+        "подписк", "рекоменд", "главная", "друзья", "профиль", "тыс",
+        "лайк", "коммент", "поиск", "мотрет", "кино под винцо",
+        "кидай скриншот", "список", "очистить", "помощь", "как добавить",
+        "lte", "wi-fi", "батарея", "сообщение", "сегодня", "входящие"
+    ]
     for line in lines:
         low = line.lower()
-        if len(line) > 60 or any(w in low for w in bad_words):
+        if any(w in low for w in bad_words):
+            continue
+        if len(line) > 60:
             continue
         if line.startswith("#") or line.startswith("@"):
             continue
-        if re.fullmatch(r"[\d\s:.,/+-]+", line):
+        if re.fullmatch(r"[\d\s:.,/+\-•|IlLTE]+", line):
             continue
-        # должно быть минимум 2 буквы
-        if len(re.findall(r'[A-Za-zА-Яа-яЁё]', line)) < 2:
+        if len(re.findall(r'[A-Za-zА-Яа-яЁё]', line)) < 3:
             continue
         return line[:100]
 
@@ -168,17 +171,24 @@ async def handler(request: Request):
         ocr_text = await ocr_extract(image_url)
         title = extract_title(ocr_text)
         if not title:
-            await send_message(chat_id, "Не смог распознать название. Напиши текстом: Название — описание")
+            await send_message(
+                chat_id,
+                "😔 Не смог распознать название.\nВведи вручную: Название — описание (или просто название)."
+            )
             return JSONResponse({"ok": True})
         cat, api_desc = await shikimori_lookup(title)
         if not cat:
             cat, api_desc = await tmdb_lookup(title)
         if not cat:
             cat = "movie"
-        final_desc = api_desc or ocr_text.replace("\n", " ")[:300]
+        final_desc = api_desc or ""
+        note = ""
+        if not final_desc:
+            final_desc = ocr_text.replace("\n", " ")[:300]
+            note = "\n\n⚠️ Описание не найдено в базе, сохранил текст со скриншота."
         ITEMS.append({"title": title, "category": cat, "description": final_desc})
         emoji = {"movie": "🎬 Фильм", "series": "📺 Сериал", "anime": "🎌 Аниме"}.get(cat, "•")
-        await send_message(chat_id, f"Сохранено {emoji}\n{title}\n{final_desc[:300]}")
+        await send_message(chat_id, f"Сохранено {emoji}\n{title}\n{final_desc[:300]}{note}")
     else:
         if " — " in text:
             title, desc = text.split(" — ", 1)
@@ -195,8 +205,11 @@ async def handler(request: Request):
         if not cat:
             cat = "movie"
         final_desc = desc or api_desc
-        ITEMS.append({"title": title, "category": cat, "description": final_desc})
+        note = ""
+        if not final_desc:
+            note = "\n\n⚠️ Описание не найдено. Можешь добавить вручную: Название — описание"
+        ITEMS.append({"title": title, "category": cat, "description": final_desc or "—"})
         emoji = {"movie": "🎬 Фильм", "series": "📺 Сериал", "anime": "🎌 Аниме"}.get(cat, "•")
-        await send_message(chat_id, f"Сохранено {emoji}\n{title}\n{final_desc[:300]}")
+        await send_message(chat_id, f"Сохранено {emoji}\n{title}\n{final_desc[:300]}{note}")
 
     return JSONResponse({"ok": True})
