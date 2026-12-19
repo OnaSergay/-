@@ -1,4 +1,5 @@
 import os
+import re
 import aiohttp
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -28,6 +29,43 @@ async def ocr_extract(image_url):
     except Exception:
         return ""
 
+def extract_title(text):
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    # Ищем строку с кавычками (часто там название)
+    for line in lines:
+        m = re.search(r'[«"“]([^«»"”]{2,60})[»"”]', line)
+        if m:
+            return m.group(1).strip()
+    # Иначе ищем первую "чистую" строку (без хэштегов, цифр и слов интерфейса)
+    bad_words = ["подписк", "рекоменд", "главная", "друзья", "профиль", "тыс", "лайк", "коммент", "поиск"]
+    for line in lines:
+        low = line.lower()
+        if len(line) > 60:
+            continue
+        if any(w in low for w in bad_words):
+            continue
+        if line.startswith("#") or line.startswith("@"):
+            continue
+        if re.fullmatch(r"[\d\s:.,/+-]+", line):
+            continue
+        return line[:100]
+    return lines[0][:100] if lines else ""
+
+async def shikimori_lookup(title):
+    url = "https://shikimori.one/api/animes"
+    params = {"search": title, "limit": 1}
+    headers = {"User-Agent": "MovieBot/1.0"}
+    async with aiohttp.ClientSession() as s:
+        async with s.get(url, params=params, headers=headers) as r:
+            if r.status != 200:
+                return None, None
+            data = await r.json()
+    if data:
+        desc = data[0].get("description") or ""
+        desc = re.sub(r"<[^>]+>", "", desc)
+        return "anime", desc.strip()
+    return None, None
+
 async def tmdb_lookup(title):
     for cat, ep in [("movie", "movie"), ("series", "tv")]:
         url = f"https://api.themoviedb.org/3/search/{ep}"
@@ -40,19 +78,6 @@ async def tmdb_lookup(title):
         res = data.get("results", [])
         if res:
             return cat, res[0].get("overview") or ""
-    return None, None
-
-async def shikimori_lookup(title):
-    url = "https://shikimori.one/api/animes"
-    params = {"search": title, "limit": 1}
-    headers = {"User-Agent": "MovieBot/1.0"}
-    async with aiohttp.ClientSession() as s:
-        async with s.get(url, params=params, headers=headers) as r:
-            if r.status != 200:
-                return None, None
-            data = await r.json()
-    if data:
-        return "anime", data[0].get("description") or ""
     return None, None
 
 @app.post("/api/webhook.py")
@@ -93,18 +118,17 @@ async def handler(request: Request):
         file_path = data.get("result", {}).get("file_path", "")
         image_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
         ocr_text = await ocr_extract(image_url)
-        lines = [l.strip() for l in ocr_text.splitlines() if l.strip()]
-        title = lines[0][:100] if lines else ""
-        desc = " ".join(lines[1:])[:500] if len(lines) > 1 else ""
+        title = extract_title(ocr_text)
+        desc = ocr_text.replace("\n", " ")[:500]
         if not title:
             await send_message(chat_id, "Не распознал. Напиши текстом.")
         else:
-            cat, tmdb_desc = await tmdb_lookup(title)
+            cat, api_desc = await shikimori_lookup(title)
             if not cat:
-                cat, tmdb_desc = await shikimori_lookup(title)
+                cat, api_desc = await tmdb_lookup(title)
             if not cat:
                 cat = "movie"
-            final_desc = desc or tmdb_desc
+            final_desc = api_desc or desc
             ITEMS.append({"title": title, "category": cat, "description": final_desc})
             emoji = {"movie": "🎬 Фильм", "series": "📺 Сериал", "anime": "🎌 Аниме"}.get(cat, "•")
             await send_message(chat_id, f"Сохранено {emoji}\n{title}\n{final_desc[:300]}")
@@ -116,12 +140,12 @@ async def handler(request: Request):
         else:
             title, desc = text, ""
         title, desc = title.strip(), desc.strip()
-        cat, tmdb_desc = await tmdb_lookup(title)
+        cat, api_desc = await shikimori_lookup(title)
         if not cat:
-            cat, tmdb_desc = await shikimori_lookup(title)
+            cat, api_desc = await tmdb_lookup(title)
         if not cat:
             cat = "movie"
-        final_desc = desc or tmdb_desc
+        final_desc = desc or api_desc
         ITEMS.append({"title": title, "category": cat, "description": final_desc})
         emoji = {"movie": "🎬 Фильм", "series": "📺 Сериал", "anime": "🎌 Аниме"}.get(cat, "•")
         await send_message(chat_id, f"Сохранено {emoji}\n{title}\n{final_desc[:300]}")
