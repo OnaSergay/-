@@ -11,7 +11,6 @@ TMDB_KEY = os.environ.get("TMDB_API_KEY", "")
 app = FastAPI()
 ITEMS = []
 
-# Клавиатура с кнопками
 MENU = {
     "keyboard": [
         [{"text": "📋 Список"}, {"text": "➕ Как добавить"}],
@@ -44,21 +43,41 @@ async def ocr_extract(image_url):
 
 def extract_title(text):
     lines = [l.strip() for l in text.splitlines() if l.strip()]
+
+    # 1. Ищем строку с кавычками любого вида
     for line in lines:
         m = re.search(r'[«"“]([^«»"”]{2,60})[»"”]', line)
         if m:
+            candidate = m.group(1).strip()
+            if len(re.findall(r'[A-Za-zА-Яа-яЁё]', candidate)) >= 2:
+                return candidate
+
+    # 2. Ищем после к/ф, фильм, сериал, аниме
+    for line in lines:
+        m = re.search(r'(?:к/ф|фильм|сериал|аниме)\s+([A-Za-zА-Яа-яЁё0-9\s\-:]{2,60})', line, re.I)
+        if m:
             return m.group(1).strip()
-    bad_words = ["подписк", "рекоменд", "главная", "друзья", "профиль", "тыс", "лайк", "коммент", "поиск"]
+
+    # 3. Первая "чистая" строка с достаточным количеством букв
+    bad_words = ["подписк", "рекоменд", "главная", "друзья", "профиль", "тыс", "лайк", "коммент", "поиск", "мотрет"]
     for line in lines:
         low = line.lower()
         if len(line) > 60 or any(w in low for w in bad_words):
             continue
-        if line.startswith("#") or line.startswith("@") or re.fullmatch(r"[\d\s:.,/+-]+", line):
+        if line.startswith("#") or line.startswith("@"):
+            continue
+        if re.fullmatch(r"[\d\s:.,/+-]+", line):
+            continue
+        # должно быть минимум 2 буквы
+        if len(re.findall(r'[A-Za-zА-Яа-яЁё]', line)) < 2:
             continue
         return line[:100]
-    return lines[0][:100] if lines else ""
+
+    return ""
 
 async def shikimori_lookup(title):
+    if len(title) < 3:
+        return None, None
     url = "https://shikimori.one/api/animes"
     params = {"search": title, "limit": 1}
     headers = {"User-Agent": "MovieBot/1.0"}
@@ -117,8 +136,7 @@ async def handler(request: Request):
         await send_message(
             chat_id,
             "Привет! Я сохраняю фильмы, сериалы и аниме.\n\n"
-            "📸 Отправь скриншот или напиши текстом:\n"
-            "Начало — сон во сне\n\n"
+            "📸 Отправь скриншот или напиши текстом:\nНачало — сон во сне\n\n"
             "Или пользуйся кнопками ниже 👇",
             reply_markup=MENU
         )
@@ -136,9 +154,7 @@ async def handler(request: Request):
     elif text == "ℹ️ Помощь":
         await send_message(
             chat_id,
-            "Команды:\n"
-            "/start — меню\n"
-            "/list — показать список\n"
+            "Команды:\n/start — меню\n/list — показать список\n"
             "Кнопка 🗑 Очистить — удалить всё."
         )
     elif photo:
@@ -151,19 +167,18 @@ async def handler(request: Request):
         image_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
         ocr_text = await ocr_extract(image_url)
         title = extract_title(ocr_text)
-        desc = ocr_text.replace("\n", " ")[:500]
         if not title:
-            await send_message(chat_id, "Не распознал. Напиши текстом.")
-        else:
-            cat, api_desc = await shikimori_lookup(title)
-            if not cat:
-                cat, api_desc = await tmdb_lookup(title)
-            if not cat:
-                cat = "movie"
-            final_desc = api_desc or desc
-            ITEMS.append({"title": title, "category": cat, "description": final_desc})
-            emoji = {"movie": "🎬 Фильм", "series": "📺 Сериал", "anime": "🎌 Аниме"}.get(cat, "•")
-            await send_message(chat_id, f"Сохранено {emoji}\n{title}\n{final_desc[:300]}")
+            await send_message(chat_id, "Не смог распознать название. Напиши текстом: Название — описание")
+            return JSONResponse({"ok": True})
+        cat, api_desc = await shikimori_lookup(title)
+        if not cat:
+            cat, api_desc = await tmdb_lookup(title)
+        if not cat:
+            cat = "movie"
+        final_desc = api_desc or ocr_text.replace("\n", " ")[:300]
+        ITEMS.append({"title": title, "category": cat, "description": final_desc})
+        emoji = {"movie": "🎬 Фильм", "series": "📺 Сериал", "anime": "🎌 Аниме"}.get(cat, "•")
+        await send_message(chat_id, f"Сохранено {emoji}\n{title}\n{final_desc[:300]}")
     else:
         if " — " in text:
             title, desc = text.split(" — ", 1)
@@ -172,6 +187,8 @@ async def handler(request: Request):
         else:
             title, desc = text, ""
         title, desc = title.strip(), desc.strip()
+        if not title:
+            return JSONResponse({"ok": True})
         cat, api_desc = await shikimori_lookup(title)
         if not cat:
             cat, api_desc = await tmdb_lookup(title)
