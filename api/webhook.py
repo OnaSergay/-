@@ -1,11 +1,12 @@
 import os
-import re
+import json
+import base64
 import aiohttp
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-OCR_KEY = os.environ["OCR_SPACE_KEY"]
+GEMINI_KEY = os.environ["GEMINI_KEY"]
 TMDB_KEY = os.environ.get("TMDB_API_KEY", "")
 
 app = FastAPI()
@@ -28,71 +29,31 @@ async def send_message(chat_id, text, reply_markup=None):
     async with aiohttp.ClientSession() as s:
         await s.post(url, json=payload)
 
-async def ocr_extract(image_url):
+async def gemini_analyze(image_bytes):
+    b64 = base64.b64encode(image_bytes).decode()
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={GEMINI_KEY}"
+    payload = {
+        "contents": [{
+            "parts": [
+                {"text": (
+                    "Это скриншот с информацией о фильме, сериале или аниме. "
+                    "Определи точное название и категорию (movie / series / anime). "
+                    "Верни строго JSON без пояснений и без markdown: "
+                    '{"title":"...","category":"movie|series|anime","description":"..."}'
+                )},
+                {"inline_data": {"mime_type": "image/jpeg", "data": b64}}
+            ]
+        }]
+    }
     async with aiohttp.ClientSession() as s:
-        async with s.post(
-            "https://api.ocr.space/parse/image",
-            data={"url": image_url, "language": "rus"},
-            headers={"apikey": OCR_KEY},
-        ) as r:
+        async with s.post(url, json=payload) as r:
             data = await r.json()
     try:
-        return data["ParsedResults"][0]["ParsedText"].strip()
+        text = data["candidates"][0]["content"]["parts"][0]["text"]
+        text = text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+        return json.loads(text)
     except Exception:
-        return ""
-
-def extract_title(text):
-    lines = [l.strip() for l in text.splitlines() if l.strip()]
-
-    for line in lines:
-        m = re.search(r'[«"“]([^«»"”]{2,60})[»"”]', line)
-        if m:
-            cand = m.group(1).strip()
-            if len(re.findall(r'[A-Za-zА-Яа-яЁё]', cand)) >= 2:
-                return cand
-
-    for line in lines:
-        m = re.search(r'(?:к/ф|фильм|сериал|аниме)\s+([A-Za-zА-Яа-яЁё0-9\s\-:]{2,60})', line, re.I)
-        if m:
-            return m.group(1).strip()
-
-    bad_words = [
-        "подписк", "рекоменд", "главная", "друзья", "профиль", "тыс",
-        "лайк", "коммент", "поиск", "мотрет", "кино под винцо",
-        "кидай скриншот", "список", "очистить", "помощь", "как добавить",
-        "lte", "wi-fi", "батарея", "сообщение", "сегодня", "входящие"
-    ]
-    for line in lines:
-        low = line.lower()
-        if any(w in low for w in bad_words):
-            continue
-        if len(line) > 60:
-            continue
-        if line.startswith("#") or line.startswith("@"):
-            continue
-        if re.fullmatch(r"[\d\s:.,/+\-•|IlLTE]+", line):
-            continue
-        if len(re.findall(r'[A-Za-zА-Яа-яЁё]', line)) < 3:
-            continue
-        return line[:100]
-
-    return ""
-
-async def shikimori_lookup(title):
-    if len(title) < 3:
-        return None, None
-    url = "https://shikimori.one/api/animes"
-    params = {"search": title, "limit": 1}
-    headers = {"User-Agent": "MovieBot/1.0"}
-    async with aiohttp.ClientSession() as s:
-        async with s.get(url, params=params, headers=headers) as r:
-            if r.status != 200:
-                return None, None
-            data = await r.json()
-    if data:
-        desc = re.sub(r"<[^>]+>", "", data[0].get("description") or "")
-        return "anime", desc.strip()
-    return None, None
+        return None
 
 async def tmdb_lookup(title):
     for cat, ep in [("movie", "movie"), ("series", "tv")]:
@@ -136,59 +97,42 @@ async def handler(request: Request):
         return JSONResponse({"ok": True})
 
     if text == "/start":
-        await send_message(
-            chat_id,
-            "Привет! Я сохраняю фильмы, сериалы и аниме.\n\n"
-            "📸 Отправь скриншот или напиши текстом:\nНачало — сон во сне\n\n"
-            "Или пользуйся кнопками ниже 👇",
-            reply_markup=MENU
-        )
+        await send_message(chat_id, "Привет! Я сохраняю фильмы, сериалы и аниме.\n\n📸 Отправь скриншот или напиши текстом:\nНачало — сон во сне\n\nИли пользуйся кнопками ниже 👇", reply_markup=MENU)
     elif text == "/list" or text == "📋 Список":
         await send_message(chat_id, format_list())
     elif text == "➕ Как добавить":
-        await send_message(
-            chat_id,
-            "📸 Отправь скриншот фильма/аниме — я распознаю название.\n"
-            "✍️ Или напиши текстом: Название — описание (описание необязательно)."
-        )
+        await send_message(chat_id, "📸 Отправь скриншот фильма/аниме — я распознаю название.\n✍️ Или напиши текстом: Название — описание.")
     elif text == "🗑 Очистить":
         ITEMS.clear()
         await send_message(chat_id, "Список очищен.")
     elif text == "ℹ️ Помощь":
-        await send_message(
-            chat_id,
-            "Команды:\n/start — меню\n/list — показать список\n"
-            "Кнопка 🗑 Очистить — удалить всё."
-        )
+        await send_message(chat_id, "Команды:\n/start — меню\n/list — список\n🗑 Очистить — удалить всё.")
     elif photo:
         file_id = photo[-1]["file_id"]
-        file_info_url = f"https://api.telegram.org/bot{BOT_TOKEN}/getFile"
         async with aiohttp.ClientSession() as s:
-            async with s.get(file_info_url, params={"file_id": file_id}) as r:
+            async with s.get(f"https://api.telegram.org/bot{BOT_TOKEN}/getFile", params={"file_id": file_id}) as r:
                 data = await r.json()
         file_path = data.get("result", {}).get("file_path", "")
         image_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
-        ocr_text = await ocr_extract(image_url)
-        title = extract_title(ocr_text)
-        if not title:
-            await send_message(
-                chat_id,
-                "😔 Не смог распознать название.\nВведи вручную: Название — описание (или просто название)."
-            )
+        async with aiohttp.ClientSession() as s:
+            async with s.get(image_url) as r:
+                image_bytes = await r.read()
+
+        result = await gemini_analyze(image_bytes)
+        if not result or not result.get("title"):
+            await send_message(chat_id, "😔 Не смог распознать. Напиши текстом: Название — описание")
             return JSONResponse({"ok": True})
-        cat, api_desc = await shikimori_lookup(title)
-        if not cat:
-            cat, api_desc = await tmdb_lookup(title)
-        if not cat:
-            cat = "movie"
-        final_desc = api_desc or ""
-        note = ""
-        if not final_desc:
-            final_desc = ocr_text.replace("\n", " ")[:300]
-            note = "\n\n⚠️ Описание не найдено в базе, сохранил текст со скриншота."
-        ITEMS.append({"title": title, "category": cat, "description": final_desc})
+
+        title = result["title"].strip()
+        cat = result.get("category", "movie")
+        desc = result.get("description", "").strip()
+        if not desc and cat in ("movie", "series"):
+            _, api_desc = await tmdb_lookup(title)
+            if api_desc:
+                desc = api_desc
+        ITEMS.append({"title": title, "category": cat, "description": desc or "—"})
         emoji = {"movie": "🎬 Фильм", "series": "📺 Сериал", "anime": "🎌 Аниме"}.get(cat, "•")
-        await send_message(chat_id, f"Сохранено {emoji}\n{title}\n{final_desc[:300]}{note}")
+        await send_message(chat_id, f"Сохранено {emoji}\n{title}\n{desc[:300]}")
     else:
         if " — " in text:
             title, desc = text.split(" — ", 1)
@@ -199,17 +143,11 @@ async def handler(request: Request):
         title, desc = title.strip(), desc.strip()
         if not title:
             return JSONResponse({"ok": True})
-        cat, api_desc = await shikimori_lookup(title)
-        if not cat:
-            cat, api_desc = await tmdb_lookup(title)
-        if not cat:
-            cat = "movie"
+        cat, api_desc = await tmdb_lookup(title)
+        cat = cat or "movie"
         final_desc = desc or api_desc
-        note = ""
-        if not final_desc:
-            note = "\n\n⚠️ Описание не найдено. Можешь добавить вручную: Название — описание"
         ITEMS.append({"title": title, "category": cat, "description": final_desc or "—"})
         emoji = {"movie": "🎬 Фильм", "series": "📺 Сериал", "anime": "🎌 Аниме"}.get(cat, "•")
-        await send_message(chat_id, f"Сохранено {emoji}\n{title}\n{final_desc[:300]}{note}")
+        await send_message(chat_id, f"Сохранено {emoji}\n{title}\n{final_desc[:300]}")
 
     return JSONResponse({"ok": True})
